@@ -734,6 +734,10 @@ class UnitreeG1(Robot):
             self._pending_arm_softstart = False
             self._softstart_arms_to_action(action)
 
+        # Grippers ride their own ZMQ channel to run_g1_server, so they are forwarded before
+        # the arm filtering below, which early-returns on an action that carries no arm targets.
+        self._send_gripper_cmd(action)
+
         action_to_publish = action
         if self.controller is not None:
             # Controller thread owns legs/waist. Here we only update joystick inputs
@@ -768,7 +772,6 @@ class UnitreeG1(Robot):
                 tau[joint.value] = arm_tau[local_idx]
 
         self.publish_lowcmd(action_to_publish, tau=tau)
-        self._send_gripper_cmd(action)
         return action
 
     def _softstart_arms_to_action(self, action: RobotAction) -> None:
