@@ -650,6 +650,10 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
         time = time_beta * self.config.time_sampling_scale + self.config.time_sampling_offset
         return time.to(dtype=torch.float32, device=device)
 
+    def sample_rtc_delay(self, bsize, device):
+        """Sample per-sample inference delays for training-time RTC."""
+        return torch.randint(0, self.config.rtc_max_delay + 1, (bsize,), device=device)
+
     def embed_prefix(
         self, images, img_masks, tokens, masks
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -698,14 +702,17 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
         pad_masks = []
         att_masks = []
 
-        # Embed timestep using sine-cosine positional encoding
+        # Embed timestep using sine-cosine positional encoding. `timestep` is (B,)
+        # for standard flow matching, or (B, chunk_size) with a timestep per action
+        # token for training-time RTC (arXiv 2512.05964) prefix conditioning.
         time_emb = create_sinusoidal_pos_embedding(
-            timestep,
+            timestep.reshape(-1),
             self.action_in_proj.out_features,
             min_period=self.config.min_period,
             max_period=self.config.max_period,
             device=timestep.device,
         )
+        time_emb = time_emb.reshape(*timestep.shape, -1)
         time_emb = time_emb.type(dtype=timestep.dtype)
 
         # Fuse timestep + action information using an MLP
@@ -741,7 +748,17 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
 
     def forward(self, images, img_masks, tokens, masks, actions, noise, time) -> Tensor:
         """Do a full training forward pass and compute the loss."""
-        time_expanded = time[:, None, None]
+        prefix_mask = None
+        if self.config.rtc_max_delay > 0:
+            # Training-time RTC (arXiv 2512.05964): sample a per-sample delay d and
+            # condition on a clean action prefix of length d. Prefix positions get
+            # time 0 (= clean data in lerobot's convention), so x_t carries the
+            # ground-truth actions there; their loss is masked out below.
+            delay = self.sample_rtc_delay(time.shape[0], time.device)
+            prefix_mask = torch.arange(self.config.chunk_size, device=time.device)[None, :] < delay[:, None]
+            time = torch.where(prefix_mask, 0.0, time[:, None])  # (B, chunk_size)
+
+        time_expanded = time[:, :, None] if time.ndim == 2 else time[:, None, None]
         x_t = time_expanded * noise + (1 - time_expanded) * actions
         u_t = noise - actions
 
@@ -786,7 +803,13 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
 
         v_t = self._apply_checkpoint(action_out_proj_func, suffix_out)
 
-        return F.mse_loss(u_t, v_t, reduction="none")
+        losses = F.mse_loss(u_t, v_t, reduction="none")
+        if prefix_mask is not None:
+            # Zero the prefix loss and renormalize so each sample's loss equals the
+            # mean over its postfix, independent of the sampled delay.
+            scale = self.config.chunk_size / (self.config.chunk_size - delay.float())
+            losses = losses * (~prefix_mask)[:, :, None] * scale[:, None, None]
+        return losses
 
     @torch.no_grad()  # see openpi `sample_actions` (slightly adapted)
     def sample_actions(
@@ -832,10 +855,42 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
 
         dt = -1.0 / num_steps
 
+        inference_delay = kwargs.get("inference_delay")
+        prev_chunk_left_over = kwargs.get("prev_chunk_left_over")
+        prefix_mask = None
+        if (
+            self.config.rtc_max_delay > 0
+            and not self._rtc_enabled()
+            and inference_delay
+            and prev_chunk_left_over is not None
+        ):
+            # Training-time RTC (arXiv 2512.05964): the model was trained with clean
+            # prefix conditioning, so hard-clamp the executed prefix (the first
+            # `inference_delay` actions of `prev_chunk_left_over`, in the model's
+            # normalized action space) and its timestep at every denoise step.
+            action_prefix = prev_chunk_left_over.to(device=device, dtype=torch.float32)
+            if action_prefix.ndim < 3:
+                action_prefix = action_prefix.unsqueeze(0)
+            action_prefix = pad_vector(action_prefix, self.config.max_action_dim)
+            if action_prefix.shape[1] < self.config.chunk_size:
+                action_prefix = F.pad(
+                    action_prefix, (0, 0, 0, self.config.chunk_size - action_prefix.shape[1])
+                )
+            prefix_mask = torch.arange(self.config.chunk_size, device=device) < inference_delay
+        elif prev_chunk_left_over is not None and self.config.rtc_max_delay == 0 and not self._rtc_enabled():
+            raise ValueError(
+                "prev_chunk_left_over was passed but neither training-time RTC (rtc_max_delay > 0) "
+                "nor inference-time RTC (rtc_config.enabled) is active"
+            )
+
         x_t = noise
         for step in range(num_steps):
             time = 1.0 + step * dt
             time_tensor = torch.tensor(time, dtype=torch.float32, device=device).expand(bsize)
+
+            if prefix_mask is not None:
+                x_t = torch.where(prefix_mask[None, :, None], action_prefix, x_t)
+                time_tensor = torch.where(prefix_mask[None, :], 0.0, time_tensor[:, None])
 
             def denoise_step_partial_call(input_x_t, current_timestep=time_tensor):
                 return self.denoise_step(
@@ -865,6 +920,9 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
 
             if self.rtc_processor is not None and self.rtc_processor.is_debug_enabled():
                 self.rtc_processor.track(time=time, x_t=x_t, v_t=v_t)
+
+        if prefix_mask is not None:
+            x_t = torch.where(prefix_mask[None, :, None], action_prefix, x_t)
 
         return x_t
 

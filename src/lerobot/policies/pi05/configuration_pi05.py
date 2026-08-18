@@ -59,6 +59,12 @@ class PI05Config(PreTrainedConfig):
     # Real-Time Chunking (RTC) configuration
     rtc_config: RTCConfig | None = None
 
+    # Training-time RTC (arXiv 2512.05964): maximum simulated inference delay in
+    # controller steps. 0 disables. When > 0, training conditions on a clean action
+    # prefix of length d ~ Unif[0, rtc_max_delay] with its loss masked, and inference
+    # hard-clamps the prefix passed via `prev_chunk_left_over` / `inference_delay`.
+    rtc_max_delay: int = 0
+
     image_resolution: tuple[int, int] = (
         DEFAULT_IMAGE_SIZE,
         DEFAULT_IMAGE_SIZE,
@@ -110,6 +116,17 @@ class PI05Config(PreTrainedConfig):
         if self.n_action_steps > self.chunk_size:
             raise ValueError(
                 f"n_action_steps ({self.n_action_steps}) cannot be greater than chunk_size ({self.chunk_size})"
+            )
+
+        if not 0 <= self.rtc_max_delay < self.chunk_size:
+            raise ValueError(
+                f"rtc_max_delay ({self.rtc_max_delay}) must be in [0, chunk_size ({self.chunk_size}))"
+            )
+
+        if self.rtc_max_delay > 0 and self.rtc_config is not None and self.rtc_config.enabled:
+            raise ValueError(
+                "rtc_max_delay (training-time RTC) and rtc_config.enabled (inference-time RTC) "
+                "are mutually exclusive"
             )
 
         if self.paligemma_variant not in ["gemma_300m", "gemma_2b"]:
