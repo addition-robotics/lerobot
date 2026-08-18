@@ -121,9 +121,11 @@ class ImageServer:
                     "backend": Cv2Backends.V4L2,
                 }
                 # Some cameras (e.g. RealSense color nodes) won't apply a resolution unless the
-                # pixel format is forced first, so pass a FOURCC through when provided.
-                if cfg.get("fourcc"):
-                    cam_kwargs["fourcc"] = cfg["fourcc"]
+                # pixel format is forced first, so pass a FOURCC through when provided. An
+                # explicit None means "leave it to the driver"; an absent key keeps MJPG.
+                fourcc = cfg.get("fourcc", "MJPG")
+                if fourcc:
+                    cam_kwargs["fourcc"] = fourcc
                 cam_config = OpenCVCameraConfig(**cam_kwargs)
                 camera = OpenCVCamera(cam_config)
 
