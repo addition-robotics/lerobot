@@ -121,7 +121,9 @@ class PiGemmaRMSNorm(nn.Module):
         if cond.shape[-1] != self.cond_dim:
             raise ValueError(f"Expected cond dim {self.cond_dim}, got {cond.shape[-1]}")
         modulation = self.dense(cond)
-        if len(x.shape) == 3:
+        if len(x.shape) == 3 and modulation.ndim == 2:
+            # (B, dim*3) broadcast over sequence; a (B, T, dim*3) per-token cond
+            # (training-time RTC) already lines up with x.
             modulation = modulation.unsqueeze(1)
         scale, shift, gate = modulation.chunk(3, dim=-1)
         normed = normed * (1 + scale.float()) + shift.float()
